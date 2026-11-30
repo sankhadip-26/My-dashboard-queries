@@ -1,0 +1,292 @@
+
+WITH date_range AS (
+  SELECT
+    DATE '2026-11-01' AS start_date,
+    DATE '2026-11-29' AS end_date
+),
+
+calendar AS (
+  SELECT order_date 
+  FROM date_range,
+  UNNEST(GENERATE_DATE_ARRAY(start_date, end_date)) AS order_date
+),
+
+-- PRODUCT TAGS AND CATEGORY MAPPING
+tags AS (
+  SELECT
+    product_id,
+
+    CASE
+      WHEN LOWER(TRIM(division)) = 'accessories'
+        AND LOWER(TRIM(article_type)) IN (
+          'backpacks', 'crossbody bags', 'duffel bags',
+          'eye masks', 'laptop sleeves', 'neck pillows',
+          'rucksacks', 'travel organisers'
+        ) THEN 'Backpacks'
+
+      WHEN LOWER(TRIM(division)) = 'accessories'
+        AND LOWER(TRIM(article_type)) IN ('belts', 'wallets')
+        THEN 'Belts & Wallets'
+
+      WHEN LOWER(TRIM(division)) = 'accessories'
+        AND LOWER(TRIM(article_type)) IN (
+          'caps & hats', 'fashion accessories', 'hair accessories',
+          'handbags', 'passport holders', 'sling bags'
+        ) THEN 'Handbags'
+
+      WHEN LOWER(TRIM(division)) = 'accessories'
+        AND LOWER(TRIM(article_type)) IN ('eyeglasses', 'sunglasses')
+        THEN 'Eyewear'
+
+      WHEN LOWER(TRIM(division)) = 'accessories'
+        AND LOWER(TRIM(article_type)) = 'trolley bags'
+        THEN 'Trolley'
+
+      WHEN LOWER(TRIM(division)) = 'home' THEN 'Home'
+      WHEN LOWER(TRIM(division)) = 'jewellery' THEN 'Jewellery'
+      WHEN LOWER(TRIM(division)) = 'footwear' THEN 'Footwear'
+      WHEN LOWER(TRIM(division)) = 'ethnic' THEN 'Ethnic'
+      WHEN LOWER(TRIM(division)) = 'beauty' THEN 'Beauty'
+      WHEN LOWER(TRIM(division)) = 'apparel' THEN 'Western'
+
+      ELSE 'Unmapped'
+    END AS category
+
+  FROM (
+    SELECT
+      product_id,
+      ANY_VALUE(LOWER(TRIM(division))) AS division,
+      ANY_VALUE(LOWER(TRIM(article_type))) AS article_type
+    FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+    GROUP BY product_id
+  )
+),
+
+-- DAILY SALES AGGREGATION
+sales_daily AS (
+  SELECT
+    DATE(oo.create_date, 'Asia/Kolkata') AS order_date,
+
+    SUM(IF(t.category = 'Backpacks', oi.quantity, 0)) AS Backpacks_Qty,
+    SUM(IF(t.category = 'Belts & Wallets', oi.quantity, 0)) AS Belts_Wallets_Qty,
+    SUM(IF(t.category = 'Handbags', oi.quantity, 0)) AS Handbags_Qty,
+    SUM(IF(t.category = 'Home', oi.quantity, 0)) AS Home_Qty,
+    SUM(IF(t.category = 'Jewellery', oi.quantity, 0)) AS Jewellery_Qty,
+    SUM(IF(t.category = 'Trolley', oi.quantity, 0)) AS Trolley_Qty,
+    SUM(IF(t.category = 'Footwear', oi.quantity, 0)) AS Footwear_Qty,
+    SUM(IF(t.category = 'Eyewear', oi.quantity, 0)) AS Eyewear_Qty,
+    SUM(IF(t.category = 'Ethnic', oi.quantity, 0)) AS Ethnic_Qty,
+    SUM(IF(t.category = 'Western', oi.quantity, 0)) AS Western_Qty,
+    SUM(IF(t.category = 'Beauty', oi.quantity, 0)) AS Beauty_Qty,
+    SUM(oi.quantity) AS Platform_Qty,
+
+    SUM(IF(t.category = 'Backpacks', oi.sp * oi.quantity, 0)) / 100000 AS Backpacks_GMV,
+    SUM(IF(t.category = 'Belts & Wallets', oi.sp * oi.quantity, 0)) / 100000 AS Belts_Wallets_GMV,
+    SUM(IF(t.category = 'Handbags', oi.sp * oi.quantity, 0)) / 100000 AS Handbags_GMV,
+    SUM(IF(t.category = 'Home', oi.sp * oi.quantity, 0)) / 100000 AS Home_GMV,
+    SUM(IF(t.category = 'Jewellery', oi.sp * oi.quantity, 0)) / 100000 AS Jewellery_GMV,
+    SUM(IF(t.category = 'Trolley', oi.sp * oi.quantity, 0)) / 100000 AS Trolley_GMV,
+    SUM(IF(t.category = 'Footwear', oi.sp * oi.quantity, 0)) / 100000 AS Footwear_GMV,
+    SUM(IF(t.category = 'Eyewear', oi.sp * oi.quantity, 0)) / 100000 AS Eyewear_GMV,
+    SUM(IF(t.category = 'Ethnic', oi.sp * oi.quantity, 0)) / 100000 AS Ethnic_GMV,
+    SUM(IF(t.category = 'Western', oi.sp * oi.quantity, 0)) / 100000 AS Western_GMV,
+    SUM(IF(t.category = 'Beauty', oi.sp * oi.quantity, 0)) / 100000 AS Beauty_GMV,
+    SUM(oi.sp * oi.quantity) / 100000 AS Platform_GMV
+
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+
+  JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+
+  LEFT JOIN tags t
+    ON t.product_id = oi.product_id
+
+  CROSS JOIN date_range d
+
+  WHERE
+    DATE(oo.create_date, 'Asia/Kolkata')
+      BETWEEN d.start_date AND d.end_date
+    AND oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+
+  GROUP BY order_date
+),
+
+-- DISTINCT PDP EVENT PRODUCT IDS
+pdp_event_ids AS (
+  SELECT DISTINCT
+    LOWER(e.product_id) AS event_product_id
+
+  FROM `slikk-prod.slikksilver.silver_pdp_events` e
+  CROSS JOIN date_range d
+
+  WHERE
+    e.create_date BETWEEN d.start_date AND d.end_date
+    AND e.product_id IS NOT NULL
+),
+
+-- PRODUCT MAPPING: SKID > SKU > BARCODE
+product_mapping AS (
+  SELECT
+    event_product_id,
+    product_id
+
+  FROM (
+    SELECT
+      e.event_product_id,
+      pp.id AS product_id,
+
+      ROW_NUMBER() OVER (
+        PARTITION BY e.event_product_id
+        ORDER BY
+          candidate.priority,
+          pp.id
+      ) AS rn
+
+    FROM pdp_event_ids e
+
+    JOIN `slikk-prod.slikkprodpublic.product_product` pp
+      ON TRUE
+
+    CROSS JOIN UNNEST([
+      STRUCT(LOWER(pp.skid) AS match_id, 1 AS priority),
+      STRUCT(LOWER(pp.sku) AS match_id, 2 AS priority),
+      STRUCT(LOWER(pp.barcode) AS match_id, 3 AS priority)
+    ]) AS candidate
+
+    WHERE
+      candidate.match_id = e.event_product_id
+  )
+
+  WHERE rn = 1
+),
+
+-- DAILY PDP AGGREGATION
+pdp_daily AS (
+  SELECT
+    e.create_date AS order_date,
+
+    SUM(IF(t.category = 'Backpacks', 1, 0)) AS Backpacks,
+    SUM(IF(t.category = 'Belts & Wallets', 1, 0)) AS Belts_Wallets,
+    SUM(IF(t.category = 'Handbags', 1, 0)) AS Handbags,
+    SUM(IF(t.category = 'Home', 1, 0)) AS Home,
+    SUM(IF(t.category = 'Jewellery', 1, 0)) AS Jewellery,
+    SUM(IF(t.category = 'Trolley', 1, 0)) AS Trolley,
+    SUM(IF(t.category = 'Footwear', 1, 0)) AS Footwear,
+    SUM(IF(t.category = 'Eyewear', 1, 0)) AS Eyewear,
+    SUM(IF(t.category = 'Ethnic', 1, 0)) AS Ethnic,
+    SUM(IF(t.category = 'Western', 1, 0)) AS Western,
+    SUM(IF(t.category = 'Beauty', 1, 0)) AS Beauty,
+    COUNT(*) AS Platform
+
+  FROM `slikk-prod.slikksilver.silver_pdp_events` e
+
+  CROSS JOIN date_range d
+
+  LEFT JOIN product_mapping pm
+    ON LOWER(e.product_id) = pm.event_product_id
+
+  LEFT JOIN tags t
+    ON t.product_id = pm.product_id
+
+  WHERE
+    e.create_date BETWEEN d.start_date AND d.end_date
+
+  GROUP BY order_date
+),
+
+-- FINAL OUTPUT: THREE ROWS PER DATE
+final AS (
+
+  -- QTY
+  SELECT
+    1 AS section_order,
+    c.order_date,
+    'Qty' AS Metric,
+
+    COALESCE(s.Backpacks_Qty, 0) AS Backpacks,
+    COALESCE(s.Belts_Wallets_Qty, 0) AS `Belts & Wallets`,
+    COALESCE(s.Handbags_Qty, 0) AS Handbags,
+    COALESCE(s.Home_Qty, 0) AS Home,
+    COALESCE(s.Jewellery_Qty, 0) AS Jewellery,
+    COALESCE(s.Trolley_Qty, 0) AS Trolley,
+    COALESCE(s.Footwear_Qty, 0) AS Footwear,
+    COALESCE(s.Eyewear_Qty, 0) AS Eyewear,
+    COALESCE(s.Ethnic_Qty, 0) AS Ethnic,
+    COALESCE(s.Western_Qty, 0) AS Western,
+    COALESCE(s.Beauty_Qty, 0) AS Beauty,
+    COALESCE(s.Platform_Qty, 0) AS Platform
+
+  FROM calendar c
+  LEFT JOIN sales_daily s USING (order_date)
+
+  UNION ALL
+
+  -- GMV
+  SELECT
+    2,
+    c.order_date,
+    'GMV (Lakhs)',
+
+    ROUND(COALESCE(s.Backpacks_GMV, 0), 3),
+    ROUND(COALESCE(s.Belts_Wallets_GMV, 0), 3),
+    ROUND(COALESCE(s.Handbags_GMV, 0), 3),
+    ROUND(COALESCE(s.Home_GMV, 0), 3),
+    ROUND(COALESCE(s.Jewellery_GMV, 0), 3),
+    ROUND(COALESCE(s.Trolley_GMV, 0), 3),
+    ROUND(COALESCE(s.Footwear_GMV, 0), 3),
+    ROUND(COALESCE(s.Eyewear_GMV, 0), 3),
+    ROUND(COALESCE(s.Ethnic_GMV, 0), 3),
+    ROUND(COALESCE(s.Western_GMV, 0), 3),
+    ROUND(COALESCE(s.Beauty_GMV, 0), 3),
+    ROUND(COALESCE(s.Platform_GMV, 0), 3)
+
+  FROM calendar c
+  LEFT JOIN sales_daily s USING (order_date)
+
+  UNION ALL
+
+  -- PDP
+  SELECT
+    3,
+    c.order_date,
+    'PDP',
+
+    COALESCE(p.Backpacks, 0),
+    COALESCE(p.Belts_Wallets, 0),
+    COALESCE(p.Handbags, 0),
+    COALESCE(p.Home, 0),
+    COALESCE(p.Jewellery, 0),
+    COALESCE(p.Trolley, 0),
+    COALESCE(p.Footwear, 0),
+    COALESCE(p.Eyewear, 0),
+    COALESCE(p.Ethnic, 0),
+    COALESCE(p.Western, 0),
+    COALESCE(p.Beauty, 0),
+    COALESCE(p.Platform, 0)
+
+  FROM calendar c
+  LEFT JOIN pdp_daily p USING (order_date)
+)
+
+SELECT
+  order_date,
+  Metric,
+  Backpacks,
+  `Belts & Wallets`,
+  Handbags,
+  Home,
+  Jewellery,
+  Trolley,
+  Footwear,
+  Eyewear,
+  Ethnic,
+  Western,
+  Beauty,
+  Platform
+
+FROM final
+
+ORDER BY
+  order_date,
+  section_order;

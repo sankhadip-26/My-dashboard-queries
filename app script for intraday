@@ -1,0 +1,525 @@
+
+/********** HOURLY DUMP CONFIGURATION **********/
+
+const HOURLY_PROJECT_ID = 'slikk-prod';
+const HOURLY_SPREADSHEET_ID = '1AXIE14YmdbKno9MTDkCVfdzGv4mrrsHL6vHN8DLf0PQ';
+const HOURLY_SHEET_NAME = 'Hourly Dump';
+const HOURLY_TIME_ZONE = 'Asia/Kolkata';
+
+const HOURLY_HEADERS = [
+  'order_date',
+  'order_hour',
+  'division',
+  'brand',
+  'gender',
+  'total_qty',
+  'gmv',
+  'gross_burn'
+];
+
+
+/**
+ * Fetch data for the previous four completed hourly buckets.
+ * The current incomplete hour is excluded.
+ */
+function HOURLY_getBigQueryRows() {
+  const sql = `
+    WITH hour_window AS (
+      SELECT
+        TIMESTAMP_SUB(
+          TIMESTAMP_TRUNC(
+            CURRENT_TIMESTAMP(),
+            HOUR,
+            'Asia/Kolkata'
+          ),
+          INTERVAL 4 HOUR
+        ) AS start_ts,
+
+        TIMESTAMP_TRUNC(
+          CURRENT_TIMESTAMP(),
+          HOUR,
+          'Asia/Kolkata'
+        ) AS end_ts
+    ),
+
+    base AS (
+      SELECT
+        DATE(oo.create_date, 'Asia/Kolkata') AS order_date,
+
+        EXTRACT(
+          HOUR FROM DATETIME(
+            oo.create_date,
+            'Asia/Kolkata'
+          )
+        ) AS order_hour,
+
+        nt.division AS division,
+        pb.name AS brand,
+
+        CASE
+  WHEN UPPER(TRIM(nt.division)) IN ('ETHNIC', 'APPAREL') THEN
+    CASE
+      WHEN STARTS_WITH(UPPER(TRIM(nt.gender)), 'M') THEN 'MEN'
+      WHEN STARTS_WITH(UPPER(TRIM(nt.gender)), 'W') THEN 'WOMEN'
+      WHEN STARTS_WITH(UPPER(TRIM(nt.gender)), 'U') THEN 'UNISEX'
+      ELSE 'UNKNOWN'
+    END
+  ELSE 'ALL'
+END AS gender,
+
+        SAFE_CAST(oi.quantity AS NUMERIC) AS quantity,
+        SAFE_CAST(oi.sp AS NUMERIC) AS sp,
+        SAFE_CAST(oi.brand_offer_sp AS NUMERIC)
+          AS brand_offer_sp
+
+      FROM \`slikk-prod.slikkprodpublic.order_order\` oo
+
+      JOIN \`slikk-prod.slikkprodpublic.order_orderitem\` oi
+        ON oo.id = oi.order_id
+
+      JOIN \`slikk-prod.slikkprodpublic.product_product\` pp
+        ON pp.id = oi.product_id
+
+      JOIN \`slikk-prod.slikkprodpublic.product_brand\` pb
+        ON pb.id = pp.brand_id
+
+      JOIN \`slikk-prod.slikksilver.product_tags\` pt
+        ON pt.product_id = pp.id
+
+      LEFT JOIN \`slikk-prod.slikkanalytics.silver_new_product_tags\` nt
+        ON nt.product_id = pp.id
+
+      CROSS JOIN hour_window hw
+
+      WHERE
+        oo.status NOT IN ('OPEN', 'FAILED')
+        AND oo.delivery_type != 'EXCHANGE'
+        AND oo.create_date >= hw.start_ts
+        AND oo.create_date < hw.end_ts
+    )
+
+    SELECT
+      CAST(order_date AS STRING) AS order_date,
+      order_hour,
+      division,
+      brand,
+      gender,
+
+      SUM(quantity) AS total_qty,
+
+      ROUND(
+        SUM(sp * quantity),
+        2
+      ) AS gmv,
+
+      ROUND(
+        SUM((brand_offer_sp - sp) * quantity),
+        2
+      ) AS gross_burn
+
+    FROM base
+
+    GROUP BY
+      order_date,
+      order_hour,
+      division,
+      brand,
+      gender
+
+    ORDER BY
+      order_date,
+      order_hour,
+      division,
+      brand,
+      gender
+  `;
+
+  let result = BigQuery.Jobs.query(
+    {
+      query: sql,
+      useLegacySql: false,
+      timeoutMs: 100000
+    },
+    HOURLY_PROJECT_ID
+  );
+
+  const jobId = result.jobReference.jobId;
+  const location = result.jobReference.location;
+
+  while (!result.jobComplete) {
+    Utilities.sleep(500);
+
+    const options = { timeoutMs: 100000 };
+    if (location) options.location = location;
+
+    result = BigQuery.Jobs.getQueryResults(
+      HOURLY_PROJECT_ID,
+      jobId,
+      options
+    );
+  }
+
+  const output = [];
+
+  while (true) {
+    if (result.rows) {
+      result.rows.forEach(r => {
+        output.push(
+          r.f.map(cell =>
+            cell.v === null ? '' : cell.v
+          )
+        );
+      });
+    }
+
+    if (!result.pageToken) break;
+
+    const options = {
+      pageToken: result.pageToken,
+      maxResults: 10000
+    };
+
+    if (location) options.location = location;
+
+    result = BigQuery.Jobs.getQueryResults(
+      HOURLY_PROJECT_ID,
+      jobId,
+      options
+    );
+  }
+
+  return output;
+}
+
+
+/**
+ * Normalize dates for consistent matching.
+ */
+function HOURLY_normalizeDate(value) {
+  if (value instanceof Date) {
+    return Utilities.formatDate(
+      value,
+      HOURLY_TIME_ZONE,
+      'yyyy-MM-dd'
+    );
+  }
+
+  return String(value || '').trim().slice(0, 10);
+}
+
+
+/**
+ * Normalize hour values.
+ */
+function HOURLY_normalizeHour(value) {
+  if (value === '' || value === null || value === undefined) {
+    return '';
+  }
+
+  const n = Number(value);
+  return Number.isFinite(n) ? n : String(value).trim();
+}
+
+
+/**
+ * Composite key:
+ * order_date + order_hour + division + brand + gender.
+ */
+function HOURLY_makeKey(row) {
+  return JSON.stringify([
+    HOURLY_normalizeDate(row[0]),
+    HOURLY_normalizeHour(row[1]),
+    String(row[2] ?? '').trim(),
+    String(row[3] ?? '').trim(),
+    String(row[4] ?? '').trim()
+  ]);
+}
+
+
+/**
+ * Normalize values before comparing rows.
+ */
+function HOURLY_normalizeCell(value, index) {
+  if (value === '' || value === null || value === undefined) {
+    return '';
+  }
+
+  if (index === 0) {
+    return HOURLY_normalizeDate(value);
+  }
+
+  if (index === 1) {
+    return HOURLY_normalizeHour(value);
+  }
+
+  if (index >= 5 && index <= 7) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : '';
+  }
+
+  return String(value).trim();
+}
+
+
+/**
+ * Compare the eight output columns.
+ */
+function HOURLY_rowsEqual(oldRow, newRow) {
+  for (let i = 0; i < 8; i++) {
+    if (
+      HOURLY_normalizeCell(oldRow[i], i) !==
+      HOURLY_normalizeCell(newRow[i], i)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+
+/**
+ * Make a sortable date/hour key.
+ */
+function HOURLY_makeBucketKey(date, hour) {
+  const normalizedDate = HOURLY_normalizeDate(date);
+  const h = Number(hour);
+
+  if (
+    !normalizedDate ||
+    hour === '' ||
+    hour === null ||
+    hour === undefined ||
+    !Number.isFinite(h) ||
+    h < 0 ||
+    h > 23
+  ) {
+    return '';
+  }
+
+  return normalizedDate + '|' +
+    String(h).padStart(2, '0');
+}
+
+
+/**
+ * Calculate the previous four completed hourly buckets.
+ * Start inclusive; end exclusive.
+ */
+function HOURLY_getRefreshWindow() {
+  const currentHour = Utilities.formatDate(
+    new Date(),
+    HOURLY_TIME_ZONE,
+    "yyyy-MM-dd'T'HH"
+  );
+
+  const parts = currentHour.split(/[-T]/).map(Number);
+
+  const end = new Date(Date.UTC(
+    parts[0],
+    parts[1] - 1,
+    parts[2],
+    parts[3]
+  ));
+
+  const start = new Date(end.getTime());
+  start.setUTCHours(start.getUTCHours() - 4);
+
+  function formatBucket(date) {
+    return (
+      date.getUTCFullYear() + '-' +
+      String(date.getUTCMonth() + 1).padStart(2, '0') + '-' +
+      String(date.getUTCDate()).padStart(2, '0') + '|' +
+      String(date.getUTCHours()).padStart(2, '0')
+    );
+  }
+
+  return {
+    start: formatBucket(start),
+    end: formatBucket(end)
+  };
+}
+
+
+/**
+ * Check whether a row belongs to the refresh window.
+ */
+function HOURLY_isInRefreshWindow(row, window) {
+  const bucket = HOURLY_makeBucketKey(row[0], row[1]);
+
+  return Boolean(
+    bucket &&
+    bucket >= window.start &&
+    bucket < window.end
+  );
+}
+
+
+/**
+ * Synchronize the Hourly Dump tab.
+ *
+ * - Updates changed rows in the previous four completed hours.
+ * - Appends new combinations in that window.
+ * - Removes obsolete combinations in that window.
+ * - Leaves all rows outside the window untouched.
+ */
+function syncHourlyDumpPrevious4Hours() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+
+  try {
+    const spreadsheet = SpreadsheetApp.openById(
+      HOURLY_SPREADSHEET_ID
+    );
+
+    let sheet = spreadsheet.getSheetByName(
+      HOURLY_SHEET_NAME
+    );
+
+    if (!sheet) {
+      sheet = spreadsheet.insertSheet(
+        HOURLY_SHEET_NAME
+      );
+    }
+
+    // Create headers if the tab is empty.
+    if (sheet.getLastRow() === 0) {
+      sheet.getRange(
+        1, 1, 1, HOURLY_HEADERS.length
+      ).setValues([HOURLY_HEADERS]);
+    } else {
+      const existingHeaders = sheet.getRange(
+        1, 1, 1, HOURLY_HEADERS.length
+      ).getDisplayValues()[0];
+
+      const headersMatch = HOURLY_HEADERS.every(
+        (header, i) => existingHeaders[i] === header
+      );
+
+      if (!headersMatch) {
+        throw new Error(
+          'Hourly Dump headers do not match the expected ' +
+          'eight columns. No data was changed.'
+        );
+      }
+    }
+
+    const window = HOURLY_getRefreshWindow();
+
+    // Fetch the current four-hour BigQuery results.
+    const freshData = HOURLY_getBigQueryRows();
+
+    // Fail safely if BigQuery unexpectedly returns no rows.
+    if (freshData.length === 0) {
+      console.log(
+        'BigQuery returned zero rows. No report rows were changed.'
+      );
+      return;
+    }
+
+    const freshByKey = new Map();
+
+    freshData.forEach(row => {
+      const fullRow = row.slice(0, 8);
+      freshByKey.set(
+        HOURLY_makeKey(fullRow),
+        fullRow
+      );
+    });
+
+    const lastRow = sheet.getLastRow();
+
+    const existing = lastRow >= 2
+      ? sheet.getRange(
+          2, 1, lastRow - 1, 8
+        ).getValues()
+      : [];
+
+    const updates = [];
+    const deleteRows = [];
+
+    existing.forEach((row, index) => {
+      // Never change rows outside the four-hour window.
+      if (!HOURLY_isInRefreshWindow(row, window)) {
+        return;
+      }
+
+      const key = HOURLY_makeKey(row);
+
+      if (!freshByKey.has(key)) {
+        deleteRows.push(index + 2);
+      } else {
+        const freshRow = freshByKey.get(key);
+
+        if (!HOURLY_rowsEqual(row, freshRow)) {
+          updates.push({
+            rowNumber: index + 2,
+            values: freshRow
+          });
+        }
+
+        freshByKey.delete(key);
+      }
+    });
+
+    // Update changed rows only.
+    updates.forEach(item => {
+      sheet.getRange(
+        item.rowNumber, 1, 1, 8
+      ).setValues([item.values]);
+    });
+
+    // Delete obsolete rows, bottom to top.
+    deleteRows
+      .sort((a, b) => b - a)
+      .forEach(rowNumber => {
+        sheet.deleteRow(rowNumber);
+      });
+
+    // Append combinations that do not already exist.
+    const appends = Array.from(freshByKey.values());
+
+    if (appends.length > 0) {
+      const firstRow = sheet.getLastRow() + 1;
+
+      sheet.getRange(
+        firstRow, 1, appends.length, 8
+      ).setValues(appends);
+    }
+
+    console.log(
+      'Hourly sync completed. Window: ' +
+      window.start + ' to before ' + window.end +
+      '. Updated: ' + updates.length +
+      ', removed: ' + deleteRows.length +
+      ', appended: ' + appends.length
+    );
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+/**
+ * Create an hourly trigger.
+ * Run this function once manually if automation is required.
+ */
+function createHourlyDumpTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(
+      trigger =>
+        trigger.getHandlerFunction() ===
+        'syncHourlyDumpPrevious4Hours'
+    )
+    .forEach(trigger => {
+      ScriptApp.deleteTrigger(trigger);
+    });
+
+  ScriptApp.newTrigger(
+    'syncHourlyDumpPrevious4Hours'
+  )
+    .timeBased()
+    .everyHours(1)
+    .create();
+}

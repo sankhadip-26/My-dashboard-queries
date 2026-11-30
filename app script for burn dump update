@@ -1,6 +1,5 @@
-
 const BURN_PROJECT_ID = 'slikk-prod';
-const BURN_SPREADSHEET_ID = '1-cu5NEo4r-9AzbvMGQcUszWsDBO7Y7YvF8Etoo6yXZ4';
+const BURN_SPREADSHEET_ID = '1W-JprjI2fwo7B9dVWzBECM9pnN2S52S3prKY2zC8skU';
 const BURN_SHEET_NAME = 'Burn Dump';
 const BURN_TIME_ZONE = 'Asia/Kolkata';
 
@@ -424,7 +423,7 @@ function createBurnDumpDailyTrigger() {
   ScriptApp.newTrigger('syncBurnDumpLast3Days')
     .timeBased()
     .everyDays(1)
-    .atHour(5)
+    .atHour(2)
     .inTimezone(BURN_TIME_ZONE)
     .create();
 }

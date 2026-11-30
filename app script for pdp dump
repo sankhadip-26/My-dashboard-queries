@@ -1,0 +1,429 @@
+const PDP_PROJECT_ID = 'slikk-prod';
+const PDP_SPREADSHEET_ID = '1W-JprjI2fwo7B9dVWzBECM9pnN2S52S3prKY2zC8skU';
+const PDP_SHEET_NAME = 'PDP Dump';
+const PDP_TIME_ZONE = 'Asia/Kolkata';
+
+const PDP_HEADERS = [
+  'create_date',
+  'division',
+  'brand',
+  'gender',
+  'article_type',
+  'pdp_views'
+];
+
+
+/**
+ * Fetch PDP data for yesterday and the day before yesterday.
+ */
+function PDP_getBigQueryRows_() {
+  const sql = `
+    WITH product_mapping AS (
+      SELECT
+        event_product_id,
+        product_id
+      FROM (
+        SELECT
+          LOWER(e.product_id) AS event_product_id,
+          pp.id AS product_id,
+
+          ROW_NUMBER() OVER (
+            PARTITION BY LOWER(e.product_id)
+            ORDER BY
+              CASE
+                WHEN LOWER(e.product_id) = LOWER(pp.skid) THEN 1
+                WHEN LOWER(e.product_id) = LOWER(pp.sku) THEN 2
+                WHEN LOWER(e.product_id) = LOWER(pp.barcode) THEN 3
+              END,
+              pp.id
+          ) AS rn
+
+        FROM (
+          SELECT DISTINCT product_id
+          FROM \`slikk-prod.slikksilver.silver_pdp_events\`
+          WHERE
+            create_date >= DATE_SUB(CURRENT_DATE('Asia/Kolkata'), INTERVAL 2 DAY)
+            AND create_date < CURRENT_DATE('Asia/Kolkata')
+            AND product_id IS NOT NULL
+        ) e
+
+        JOIN \`slikk-prod.slikkprodpublic.product_product\` pp
+          ON LOWER(e.product_id) = LOWER(pp.skid)
+          OR LOWER(e.product_id) = LOWER(pp.sku)
+          OR LOWER(e.product_id) = LOWER(pp.barcode)
+      )
+      WHERE rn = 1
+    ),
+
+    pdp_by_product AS (
+      SELECT
+        e.create_date,
+        pm.product_id,
+        COUNT(*) AS pdp_views
+
+      FROM \`slikk-prod.slikksilver.silver_pdp_events\` e
+
+      LEFT JOIN product_mapping pm
+        ON LOWER(e.product_id) = pm.event_product_id
+
+      WHERE
+        e.create_date >= DATE_SUB(CURRENT_DATE('Asia/Kolkata'), INTERVAL 2 DAY)
+        AND e.create_date < CURRENT_DATE('Asia/Kolkata')
+
+      GROUP BY
+        e.create_date,
+        pm.product_id
+    ),
+
+    tags AS (
+      SELECT DISTINCT
+        product_id,
+        division,
+        gender,
+        article_type
+      FROM \`slikk-prod.slikkanalytics.silver_new_product_tags\`
+    )
+
+    SELECT
+      p.create_date,
+      nt.division,
+      pb.name AS brand,
+      nt.gender,
+      nt.article_type,
+      SUM(p.pdp_views) AS pdp_views
+
+    FROM pdp_by_product p
+
+    LEFT JOIN tags nt
+      ON nt.product_id = p.product_id
+
+    LEFT JOIN \`slikk-prod.slikkprodpublic.product_product\` pp
+      ON pp.id = p.product_id
+
+    LEFT JOIN \`slikk-prod.slikkprodpublic.product_brand\` pb
+      ON pb.id = pp.brand_id
+
+    GROUP BY
+      p.create_date,
+      nt.division,
+      pb.name,
+      nt.gender,
+      nt.article_type
+
+    ORDER BY
+      p.create_date,
+      nt.division,
+      pb.name,
+      nt.gender,
+      nt.article_type
+  `;
+  let result = BigQuery.Jobs.query(
+    {
+      query: sql,
+      useLegacySql: false,
+      timeoutMs: 100000
+    },
+    PDP_PROJECT_ID
+  );
+
+  const jobId = result.jobReference.jobId;
+  const location = result.jobReference.location;
+
+  while (!result.jobComplete) {
+    Utilities.sleep(500);
+
+    result = BigQuery.Jobs.getQueryResults(
+      PDP_PROJECT_ID,
+      jobId,
+      {
+        location: location,
+        timeoutMs: 100000
+      }
+    );
+  }
+
+  const output = [];
+
+  while (true) {
+    if (result.rows) {
+      result.rows.forEach(row => {
+        output.push(
+          row.f.map(cell => cell.v === null ? '' : cell.v)
+        );
+      });
+    }
+
+    if (!result.pageToken) break;
+
+    result = BigQuery.Jobs.getQueryResults(
+      PDP_PROJECT_ID,
+      jobId,
+      {
+        location: location,
+        pageToken: result.pageToken,
+        maxResults: 10000
+      }
+    );
+  }
+
+  return output;
+}
+
+
+/**
+ * Normalize dates for consistent matching.
+ */
+function PDP_normalizeDate_(value) {
+  if (value instanceof Date) {
+    return Utilities.formatDate(
+      value,
+      PDP_TIME_ZONE,
+      'yyyy-MM-dd'
+    );
+  }
+
+  return String(value || '').trim().slice(0, 10);
+}
+
+
+/**
+ * Build a composite key from columns A:E.
+ */
+function PDP_makeKey_(row) {
+  return JSON.stringify(
+    row.slice(0, 5).map((value, index) => {
+      if (value === null || value === undefined || value === '') {
+        return '';
+      }
+
+      return index === 0
+        ? PDP_normalizeDate_(value)
+        : String(value).trim();
+    })
+  );
+}
+
+
+/**
+ * Normalize cells before comparing PDP views.
+ */
+function PDP_normalizeCell_(value, index) {
+  if (value === null || value === undefined || value === '') {
+    return '';
+  }
+
+  if (index === 0) {
+    return PDP_normalizeDate_(value);
+  }
+
+  if (index === 5) {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : '';
+  }
+
+  return String(value).trim();
+}
+
+
+/**
+ * Compare report values in columns A:F.
+ */
+function PDP_rowsEqual_(oldRow, newRow) {
+  for (let i = 0; i < 6; i++) {
+    if (
+      PDP_normalizeCell_(oldRow[i], i) !==
+      PDP_normalizeCell_(newRow[i], i)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+
+/**
+ * Daily sync into the existing PDP Dump tab.
+ *
+ * - Backfills row_key for existing rows.
+ * - Updates changed rows within the two-day window.
+ * - Appends new combinations.
+ * - Removes obsolete combinations within the window.
+ * - Preserves dates outside the window.
+ */
+function PDP_syncLast2Days() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+
+  try {
+    const spreadsheet =
+      SpreadsheetApp.openById(PDP_SPREADSHEET_ID);
+
+    const sheet =
+      spreadsheet.getSheetByName(PDP_SHEET_NAME);
+
+    if (!sheet) {
+      throw new Error('Sheet not found: ' + PDP_SHEET_NAME);
+    }
+
+    // Ensure column G exists for the technical key.
+    if (sheet.getMaxColumns() < 7) {
+      sheet.insertColumnsAfter(
+        sheet.getMaxColumns(),
+        7 - sheet.getMaxColumns()
+      );
+    }
+
+    sheet.getRange(1, 7).setValue('row_key');
+
+    // Calculate yesterday and the day before yesterday in IST.
+    const today = Utilities.formatDate(
+      new Date(),
+      PDP_TIME_ZONE,
+      'yyyy-MM-dd'
+    );
+
+    const todayDate = new Date(today + 'T00:00:00Z');
+
+    const yesterdayDate = new Date(todayDate);
+    yesterdayDate.setUTCDate(yesterdayDate.getUTCDate() - 1);
+
+    const dayBeforeDate = new Date(todayDate);
+    dayBeforeDate.setUTCDate(dayBeforeDate.getUTCDate() - 2);
+
+    const start = dayBeforeDate.toISOString().slice(0, 10);
+    const end = yesterdayDate.toISOString().slice(0, 10);
+
+    const lastRow = sheet.getLastRow();
+
+    const existing = lastRow >= 2
+      ? sheet.getRange(2, 1, lastRow - 1, 7).getValues()
+      : [];
+
+    // Backfill keys for existing rows.
+    const keyValues = existing.map(row => {
+      const hasData = row
+        .slice(0, 6)
+        .some(value => value !== '' && value !== null);
+
+      const key = hasData ? PDP_makeKey_(row) : '';
+      row[6] = key;
+      return [key];
+    });
+
+    if (keyValues.length > 0) {
+      sheet.getRange(2, 7, keyValues.length, 1)
+        .setValues(keyValues);
+    }
+
+    // Fetch fresh BigQuery data.
+    const freshData = PDP_getBigQueryRows_();
+
+    // Avoid deleting existing rows if BigQuery unexpectedly returns no data.
+    if (freshData.length === 0) {
+      console.log(
+        'BigQuery returned zero rows. No report rows were changed.'
+      );
+
+      sheet.hideColumns(7);
+      return;
+    }
+
+    const freshByKey = new Map();
+
+    freshData.forEach(row => {
+      const fullRow = [...row, PDP_makeKey_(row)];
+      freshByKey.set(fullRow[6], fullRow);
+    });
+
+    const updates = [];
+    const deleteRows = [];
+
+    existing.forEach((row, index) => {
+      const date = PDP_normalizeDate_(row[0]);
+
+      // Preserve dates outside the refresh window.
+      if (!date || date < start || date > end) {
+        return;
+      }
+
+      const key = row[6];
+
+      if (!freshByKey.has(key)) {
+        // This combination disappeared from refreshed results.
+        deleteRows.push(index + 2);
+      } else {
+        const freshRow = freshByKey.get(key);
+
+        if (!PDP_rowsEqual_(row, freshRow)) {
+          updates.push({
+            rowNumber: index + 2,
+            values: freshRow
+          });
+        }
+
+        // This existing combination has been matched.
+        freshByKey.delete(key);
+      }
+    });
+
+    // Update only rows whose values changed.
+    updates.forEach(item => {
+      sheet.getRange(item.rowNumber, 1, 1, 7)
+        .setValues([item.values]);
+    });
+
+    // Remove obsolete rows, bottom to top.
+    deleteRows
+      .sort((a, b) => b - a)
+      .forEach(rowNumber => {
+        sheet.deleteRow(rowNumber);
+      });
+
+    // Append only combinations not already in the sheet.
+    const appends = Array.from(freshByKey.values());
+
+    if (appends.length > 0) {
+      sheet.getRange(
+        sheet.getLastRow() + 1,
+        1,
+        appends.length,
+        7
+      ).setValues(appends);
+    }
+
+    // Hide the technical key column.
+    sheet.hideColumns(7);
+
+    console.log(
+      'Sync completed. Updated: ' + updates.length +
+      ', removed: ' + deleteRows.length +
+      ', appended: ' + appends.length
+    );
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+/**
+ * Run once to create the daily trigger.
+ */
+function PDP_createDailyTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(
+      trigger =>
+        trigger.getHandlerFunction() === 'PDP_syncLast2Days'
+    )
+    .forEach(trigger => {
+      ScriptApp.deleteTrigger(trigger);
+    });
+
+  ScriptApp.newTrigger('PDP_syncLast2Days')
+    .timeBased()
+    .everyDays(1)
+    .atHour(5)
+    .inTimezone(PDP_TIME_ZONE)
+    .create();
+}

@@ -1,6 +1,6 @@
 const PROJECT_ID = 'slikk-prod';
-const SPREADSHEET_ID = '1-cu5NEo4r-9AzbvMGQcUszWsDBO7Y7YvF8Etoo6yXZ4';
-const SHEET_NAME = 'Oct Dump';
+const SPREADSHEET_ID = '1W-JprjI2fwo7B9dVWzBECM9pnN2S52S3prKY2zC8skU';
+const SHEET_NAME = 'Nov Dump';
 const TIME_ZONE = 'Asia/Kolkata';
 
 const HEADERS = [
@@ -31,7 +31,7 @@ function getBigQueryRows_() {
         COALESCE(pb.name, 'NA') AS brand,
         nt.category AS category,
         nt.article_type AS article_type,
-        pt.gender AS gender,
+        nt.gender AS gender,
         pp.sku AS sku,
         SAFE_CAST(oi.quantity AS NUMERIC) AS quantity,
         SAFE_CAST(oi.sp AS NUMERIC) AS sp_num,
@@ -429,7 +429,7 @@ function createDailyTrigger() {
   ScriptApp.newTrigger('syncLast3Days')
     .timeBased()
     .everyDays(1)
-    .atHour(5)
+    .atHour(2)
     .inTimezone(TIME_ZONE)
     .create();
 }

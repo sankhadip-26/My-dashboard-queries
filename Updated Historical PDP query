@@ -1,0 +1,265 @@
+WITH date_range AS (
+  SELECT
+    DATE '2026-12-01' AS start_date,
+    DATE '2026-12-01' AS end_date
+),
+
+-- 1. PDP PRODUCT MAPPING
+product_mapping AS (
+  SELECT
+    event_product_id,
+    product_id
+  FROM (
+    SELECT
+      LOWER(TRIM(e.product_id)) AS event_product_id,
+      pp.id AS product_id,
+
+      ROW_NUMBER() OVER (
+        PARTITION BY LOWER(TRIM(e.product_id))
+        ORDER BY
+          CASE
+            WHEN LOWER(TRIM(e.product_id)) = LOWER(TRIM(pp.skid))
+              THEN 1
+            WHEN LOWER(TRIM(e.product_id)) = LOWER(TRIM(pp.sku))
+              THEN 2
+            WHEN LOWER(TRIM(e.product_id)) = LOWER(TRIM(pp.barcode))
+              THEN 3
+          END,
+          pp.id
+      ) AS rn
+
+    FROM (
+      SELECT DISTINCT product_id
+
+      FROM `slikk-prod.slikksilver.silver_pdp_events`
+
+      CROSS JOIN date_range d
+
+      WHERE create_date BETWEEN d.start_date AND d.end_date
+        AND product_id IS NOT NULL
+        AND TRIM(product_id) != ''
+    ) e
+
+    JOIN `slikk-prod.slikkprodpublic.product_product` pp
+      ON LOWER(TRIM(e.product_id)) = LOWER(TRIM(pp.skid))
+      OR LOWER(TRIM(e.product_id)) = LOWER(TRIM(pp.sku))
+      OR LOWER(TRIM(e.product_id)) = LOWER(TRIM(pp.barcode))
+  )
+
+  WHERE rn = 1
+),
+
+-- 2. PDP VIEWS AT DATE AND PRODUCT LEVEL
+pdp_by_product AS (
+  SELECT
+    e.create_date,
+    pm.product_id,
+    COUNT(*) AS pdp_views
+
+  FROM `slikk-prod.slikksilver.silver_pdp_events` e
+
+  JOIN product_mapping pm
+    ON LOWER(TRIM(e.product_id)) = pm.event_product_id
+
+  CROSS JOIN date_range d
+
+  WHERE e.create_date BETWEEN d.start_date AND d.end_date
+
+  GROUP BY
+    e.create_date,
+    pm.product_id
+),
+
+-- 3. PRIMARY TAXONOMY
+new_tags AS (
+  SELECT
+    product_id,
+
+    MAX(NULLIF(TRIM(division), '')) AS division,
+
+    MAX(NULLIF(TRIM(article_type), '')) AS article_type
+
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+
+  GROUP BY product_id
+),
+
+-- 4. LEGACY TAXONOMY FOR FALLBACK
+legacy_tags AS (
+  SELECT
+    product_id,
+
+    MAX(NULLIF(TRIM(fashion_style), '')) AS fashion_style,
+
+    MAX(NULLIF(TRIM(subcategory), '')) AS subcategory,
+
+    MAX(NULLIF(TRIM(gender), '')) AS gender
+
+  FROM `slikk-prod.slikksilver.product_tags`
+
+  GROUP BY product_id
+),
+
+-- 5. RESOLVE MISSING ATTRIBUTES
+resolved_tags AS (
+  SELECT
+    p.create_date,
+    p.product_id,
+
+    -- DIVISION: NEW TAXONOMY FIRST
+    -- FALLBACK: LEGACY FASHION STYLE
+    COALESCE(
+      NULLIF(TRIM(nt.division), ''),
+      NULLIF(TRIM(pt.fashion_style), '')
+    ) AS division,
+
+    -- ARTICLE TYPE: NEW TAXONOMY FIRST
+    -- FALLBACK: LEGACY SUBCATEGORY
+    COALESCE(
+      NULLIF(TRIM(nt.article_type), ''),
+      NULLIF(TRIM(pt.subcategory), '')
+    ) AS article_type,
+
+    -- GENDER: ARTICLE TYPE MASTER FIRST
+    -- FALLBACK: LEGACY GENDER
+    COALESCE(
+      NULLIF(TRIM(pa.gender), ''),
+      NULLIF(TRIM(pt.gender), '')
+    ) AS gender,
+
+    COALESCE(pb.name, 'NA') AS brand,
+
+    p.pdp_views
+
+  FROM pdp_by_product p
+
+  JOIN `slikk-prod.slikkprodpublic.product_product` pp
+    ON pp.id = p.product_id
+
+  JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pb.id = pp.brand_id
+
+  -- PRIMARY TAXONOMY
+  LEFT JOIN new_tags nt
+    ON nt.product_id = pp.id
+
+  -- PRIMARY GENDER SOURCE
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_style` ps
+    ON ps.id = pp.style_ref_id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_articletype` pa
+    ON pa.id = ps.article_type_id
+
+  -- LEGACY FALLBACK ONLY IF ANY PRIMARY ATTRIBUTE IS MISSING
+  LEFT JOIN legacy_tags pt
+    ON pt.product_id = pp.id
+    AND (
+      NULLIF(TRIM(nt.division), '') IS NULL
+      OR NULLIF(TRIM(nt.article_type), '') IS NULL
+      OR NULLIF(TRIM(pa.gender), '') IS NULL
+    )
+),
+
+-- 6. UPDATED DIVISION CLASSIFICATION
+base AS (
+  SELECT
+    create_date,
+
+    CASE
+      -- WESTERN, ETHNIC AND FOOTWEAR GENDER SPLIT
+      WHEN LOWER(TRIM(division)) IN (
+        'apparel', 'western', 'ethnic', 'footwear'
+      )
+      THEN CONCAT(
+        CASE
+          WHEN LOWER(TRIM(division)) IN (
+            'apparel', 'western'
+          )
+            THEN 'Western'
+
+          WHEN LOWER(TRIM(division)) = 'ethnic'
+            THEN 'Ethnic'
+
+          WHEN LOWER(TRIM(division)) = 'footwear'
+            THEN 'Footwear'
+        END,
+
+        ' - ',
+
+        CASE
+          WHEN LOWER(TRIM(gender)) IN (
+            'men', 'male', 'man'
+          )
+            THEN 'Men'
+
+          WHEN LOWER(TRIM(gender)) IN (
+            'women', 'womens', 'female', 'woman'
+          )
+            THEN 'Women'
+
+          WHEN LOWER(TRIM(gender)) IN (
+            'unisex', 'unsiex'
+          )
+            THEN 'Unisex'
+
+          ELSE 'Unknown'
+        END
+      )
+
+      -- JEWELLERY GOLD AND NON GOLD SPLIT
+      WHEN LOWER(TRIM(division)) = 'jewellery'
+      THEN
+        CASE
+          WHEN LOWER(TRIM(article_type)) IN (
+            'gold coin', 'gold coins'
+          )
+            THEN 'Jewellery - Gold'
+
+          ELSE 'Jewellery - Non Gold'
+        END
+
+      -- HOME DIVISION MAPPING
+      WHEN LOWER(TRIM(division)) IN (
+        'home', 'home & living'
+      )
+        THEN 'Home'
+
+      -- ACCESSORIES DIVISION MAPPING
+      WHEN LOWER(TRIM(division)) IN (
+        'accessories', 'travel & luggages'
+      )
+        THEN 'Accessories'
+
+      -- ALL OTHER DIVISIONS UNCHANGED
+      ELSE division
+
+    END AS division,
+
+    brand,
+    article_type,
+    pdp_views
+
+  FROM resolved_tags
+)
+
+-- 7. FINAL OUTPUT
+SELECT
+  create_date,
+  division,
+  brand,
+  article_type,
+  SUM(pdp_views) AS pdp_views
+
+FROM base
+
+GROUP BY
+  create_date,
+  division,
+  brand,
+  article_type
+
+ORDER BY
+  create_date,
+  division,
+  brand,
+  article_type;

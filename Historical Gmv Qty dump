@@ -1,8 +1,10 @@
-
 WITH date_range AS (
   SELECT
-    DATE '2026-10-01' AS start_date,
-    DATE '2026-10-22' AS end_date
+    DATE '2026-12-01' AS start_date,
+    DATE_SUB(
+      CURRENT_DATE('Asia/Kolkata'),
+      INTERVAL 1 DAY
+    ) AS end_date
 ),
 
 base AS (
@@ -12,7 +14,7 @@ base AS (
     COALESCE(pb.name, 'NA') AS brand,
     nt.category AS category,
     nt.article_type AS article_type,
-    nt.gender AS gender,
+    pa.gender AS gender,
     pp.sku AS sku,
     SAFE_CAST(oi.quantity AS NUMERIC) AS quantity,
     SAFE_CAST(oi.sp AS NUMERIC) AS sp_num,
@@ -35,6 +37,13 @@ base AS (
   LEFT JOIN `slikk-prod.slikkanalytics.silver_new_product_tags` nt
     ON nt.product_id = pp.id
 
+  -- Updated gender source
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_style` ps
+    ON ps.id = pp.style_ref_id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_articletype` pa
+    ON pa.id = ps.article_type_id
+
   CROSS JOIN date_range d
 
   WHERE
@@ -55,7 +64,10 @@ SELECT
 
   SUM(quantity) AS total_qty_sold,
 
-  ROUND(SUM(sp_num * quantity), 2) AS total_gmv,
+  ROUND(
+    SUM(sp_num * quantity),
+    2
+  ) AS total_gmv,
 
   ROUND(
     SAFE_DIVIDE(

@@ -1,0 +1,339 @@
+WITH date_range AS (
+  SELECT
+    DATE_TRUNC(
+      CURRENT_DATE('Asia/Kolkata'), MONTH
+    ) AS start_date,
+
+    DATE_SUB(
+      CURRENT_DATE('Asia/Kolkata'), INTERVAL 1 DAY
+    ) AS end_date
+),
+
+-- =====================================================
+-- 1. PRODUCT TAXONOMY
+-- =====================================================
+
+new_tags AS (
+  SELECT
+    product_id,
+    division,
+    article_type
+
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY product_id
+    ORDER BY
+      IF(division IS NULL, 1, 0),
+      IF(article_type IS NULL, 1, 0),
+      division,
+      article_type
+  ) = 1
+),
+
+-- =====================================================
+-- 2. RETURN QUANTITY
+-- =====================================================
+
+return_qty AS (
+  SELECT
+    order_item_id,
+    SUM(return_qty) AS return_quantity
+
+  FROM (
+    SELECT
+      roi.order_item_id,
+
+      CASE
+        WHEN ro.status NOT IN (
+          'OPEN',
+          'ACCEPTED',
+          'CANCELLED',
+          'DELIVERY_CANCELLED',
+          'PICKUP_CANCELLED',
+          'RETURN_CANCELLED',
+          'RETURN_REJECTED',
+          'ATTEMPT_FAILED'
+        )
+        AND oo.status IN (
+          'COMPLETED',
+          'PACKED',
+          'SHIPPED',
+          'OUT_FOR_DELIVERY',
+          'ACCEPTED'
+        )
+        THEN SAFE_CAST(roi.quantity AS NUMERIC)
+      END AS return_qty,
+
+      ROW_NUMBER() OVER (
+        PARTITION BY
+          roi.order_item_id,
+          CASE
+            WHEN oo.status = 'CANCELLED' THEN 'FIXED'
+            ELSE CAST(ro.id AS STRING)
+          END
+        ORDER BY ro.create_date ASC
+      ) AS rn
+
+    FROM `slikk-prod.slikkprodpublic.order_returnorderitem` roi
+
+    JOIN `slikk-prod.slikkprodpublic.order_returnorder` ro
+      ON roi.return_order_id = ro.id
+
+    JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+      ON oi.id = roi.order_item_id
+
+    JOIN `slikk-prod.slikkprodpublic.order_order` oo
+      ON oo.id = oi.order_id
+
+    CROSS JOIN date_range d
+
+    WHERE oo.delivery_type != 'EXCHANGE'
+      AND LOWER(ro.return_type) NOT LIKE '%exchange%'
+      AND DATE(oo.create_date, 'Asia/Kolkata')
+          BETWEEN d.start_date AND d.end_date
+  )
+
+  WHERE rn = 1
+  GROUP BY order_item_id
+),
+
+-- =====================================================
+-- 3. SALES BASE WITH CUSTOM DIVISION MAPPING
+-- =====================================================
+
+base AS (
+  SELECT
+
+    CASE
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'backpacks',
+          'crossbody bags',
+          'duffel bags',
+          'laptop sleeves',
+          'rucksacks'
+        )
+        THEN 'Backpacks'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'fashion accessories',
+          'handbags',
+          'passport holders',
+          'sling bags'
+        )
+        THEN 'Handbags'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'eyeglasses',
+          'sunglasses'
+        )
+        THEN 'Eyewear'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'trolley bags',
+          'eye masks',
+          'neck pillows',
+          'travel organisers'
+        )
+        THEN 'Trolley'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        THEN NULL
+
+      WHEN LOWER(TRIM(nt.division)) = 'apparel'
+        THEN 'Western'
+
+      ELSE INITCAP(LOWER(TRIM(nt.division)))
+
+    END AS division,
+
+    INITCAP(
+      LOWER(
+        COALESCE(NULLIF(TRIM(pb.name), ''), 'NA')
+      )
+    ) AS brand,
+
+    oo.status AS order_status,
+
+    REGEXP_CONTAINS(
+      TO_JSON_STRING(oo.log),
+      r'"status":"PACKED"'
+    ) AS was_packed,
+
+    SAFE_CAST(oi.quantity AS NUMERIC) AS quantity,
+
+    SAFE_CAST(
+      oi.fulfilled_quantity AS NUMERIC
+    ) AS fulfilled_quantity,
+
+    COALESCE(rq.return_quantity, 0) AS return_quantity,
+
+    SAFE_CAST(oi.sp AS NUMERIC) AS sp,
+
+    SAFE_CAST(
+      oi.brand_offer_sp AS NUMERIC
+    ) AS brand_offer_sp
+
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+
+  JOIN `slikk-prod.slikkprodpublic.store_store` ss
+    ON oo.store_id = ss.id
+
+  JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+
+  JOIN `slikk-prod.slikkprodpublic.product_product` pp
+    ON pp.id = oi.product_id
+
+  JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pb.id = pp.brand_id
+
+  LEFT JOIN new_tags nt
+    ON nt.product_id = pp.id
+
+  LEFT JOIN return_qty rq
+    ON rq.order_item_id = oi.id
+
+  CROSS JOIN date_range d
+
+  WHERE oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+
+    AND DATE(oo.create_date, 'Asia/Kolkata')
+        BETWEEN d.start_date AND d.end_date
+
+    AND EXISTS (
+      SELECT 1
+      FROM `slikk-prod.slikksilver.product_tags` pt
+      WHERE pt.product_id = pp.id
+    )
+),
+
+-- =====================================================
+-- 4. NET QUANTITY, DECLINED AND CANCELLED QUANTITY
+-- =====================================================
+
+quantity_metrics AS (
+  SELECT
+    *,
+
+    GREATEST(
+      CASE
+        WHEN order_status NOT IN (
+          'CANCELLED',
+          'DECLINED',
+          'RTO_CANCELLED',
+          'RTO_DELIVERED',
+          'RTO_INITIATED'
+        )
+        THEN COALESCE(fulfilled_quantity, 0)
+        ELSE 0
+      END - return_quantity,
+      0
+    ) AS net_qty_sold,
+
+    CASE
+      WHEN order_status != 'CANCELLED'
+        THEN quantity - fulfilled_quantity
+
+      WHEN order_status = 'CANCELLED'
+        AND was_packed IS TRUE
+        THEN quantity - fulfilled_quantity
+
+      WHEN order_status = 'CANCELLED'
+        AND was_packed IS FALSE
+        THEN 0
+    END AS declined_qty,
+
+    CASE
+      WHEN order_status IN (
+        'CANCELLED',
+        'RTO_DELIVERED',
+        'RTO_INITIATED'
+      )
+        AND was_packed IS TRUE
+        THEN fulfilled_quantity
+
+      WHEN order_status IN (
+        'CANCELLED',
+        'RTO_DELIVERED',
+        'RTO_INITIATED'
+      )
+        AND was_packed IS FALSE
+        THEN quantity
+
+      ELSE 0
+    END AS cancelled_qty
+
+  FROM base
+),
+
+-- =====================================================
+-- 5. GMV, NMV BEFORE DISCOUNT AND BURN
+-- =====================================================
+
+-- =====================================================
+-- 5. GMV, NMV, BURN AND TOTAL BRAND OFFER SP
+-- =====================================================
+
+value_metrics AS (
+  SELECT
+    division,
+    brand,
+    quantity,
+    net_qty_sold,
+
+    sp * quantity AS gmv,
+
+    (sp * quantity)
+      - (sp * COALESCE(declined_qty, 0))
+      - (sp * COALESCE(cancelled_qty, 0))
+      - (sp * return_quantity)
+      AS nmv_before_discount,
+
+    (brand_offer_sp - sp) * net_qty_sold
+      AS burn,
+
+    brand_offer_sp * net_qty_sold AS total_brand_offer_sp
+
+  FROM quantity_metrics
+)
+
+-- =====================================================
+-- 6. FINAL DIVISION × BRAND LEVEL SUMMARY
+-- =====================================================
+
+SELECT
+  division,
+  brand,
+
+  ROUND(SUM(gmv), 2) AS gmv,
+
+  SUM(quantity) AS qty,
+
+  SUM(net_qty_sold) AS net_qty_sold,
+
+  ROUND(SUM(nmv_before_discount), 2)
+    AS nmv_before_discount,
+
+  ROUND(SUM(burn), 2) AS burn,
+
+  ROUND(SUM(total_brand_offer_sp), 2)
+    AS total_brand_offer_sp
+
+FROM value_metrics
+
+WHERE division IS NOT NULL
+  AND TRIM(division) != ''
+
+GROUP BY
+  division,
+  brand
+
+ORDER BY
+  division ASC,
+  gmv DESC

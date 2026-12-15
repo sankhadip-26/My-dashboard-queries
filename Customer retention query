@@ -1,0 +1,323 @@
+WITH date_range AS (
+  SELECT
+    DATE '2024-08-01' AS start_date,
+    DATE_SUB(
+      CURRENT_DATE('Asia/Kolkata'),
+      INTERVAL 1 DAY
+    ) AS end_date
+),
+
+-- 1. ELIGIBLE ORDERS
+eligible_orders AS (
+  SELECT
+    oo.id,
+    oo.order_id,
+    TRIM(CAST(oo.mobile AS STRING)) AS mobile,
+    oo.create_date
+
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+  CROSS JOIN date_range d
+
+  WHERE oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+    AND oo.mobile IS NOT NULL
+    AND TRIM(CAST(oo.mobile AS STRING)) != ''
+    AND oo.order_id IS NOT NULL
+    AND DATE(oo.create_date, 'Asia/Kolkata')
+        BETWEEN d.start_date AND d.end_date
+),
+
+-- 2. UNIQUE CUSTOMER ORDERS
+order_level AS (
+  SELECT
+    mobile,
+    order_id,
+    MIN(create_date) AS order_timestamp
+
+  FROM eligible_orders
+  GROUP BY 1, 2
+),
+
+-- 3. PRODUCT TAXONOMY
+tags AS (
+  SELECT
+    product_id,
+    division,
+    article_type
+
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY product_id
+    ORDER BY
+      division IS NULL,
+      category IS NULL,
+      article_type IS NULL,
+      division,
+      category,
+      article_type
+  ) = 1
+),
+
+-- 4. CUSTOMER ORDERS WITH DIVISION AND BRAND
+base AS (
+  SELECT DISTINCT
+    o.mobile,
+    o.order_id,
+    DATE(o.order_timestamp, 'Asia/Kolkata') AS order_date,
+
+    CASE
+      WHEN LOWER(TRIM(nt.division)) IN (
+        'apparel', 'ethnic', 'footwear'
+      )
+      THEN CONCAT(
+        CASE LOWER(TRIM(nt.division))
+          WHEN 'apparel' THEN 'Western'
+          WHEN 'ethnic' THEN 'Ethnic'
+          WHEN 'footwear' THEN 'Footwear'
+        END,
+        ' - ',
+        CASE
+          WHEN UPPER(TRIM(pa.gender)) IN (
+            'WOMEN', 'WOMENS'
+          ) THEN 'Women'
+          ELSE COALESCE(
+            NULLIF(INITCAP(TRIM(pa.gender)), ''),
+            'NA'
+          )
+        END
+      )
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'backpacks',
+          'duffel bags',
+          'laptop sleeves',
+          'rucksacks'
+        ) THEN 'Backpacks'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'fashion accessories',
+          'handbags',
+          'crossbody bags',
+          'sling & crossbody',
+          'passport holders',
+          'sling bags'
+        ) THEN 'Handbags'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'eyeglasses',
+          'sunglasses'
+        ) THEN 'Eyewear'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'trolley bags',
+          'eye masks',
+          'neck pillows',
+          'travel organisers'
+        ) THEN 'Trolley'
+
+      WHEN LOWER(TRIM(nt.division)) = 'accessories'
+        AND LOWER(TRIM(nt.article_type)) IN (
+          'belts',
+          'wallets'
+        ) THEN 'Belt & Wallet'
+
+      ELSE NULLIF(INITCAP(TRIM(nt.division)), '')
+
+    END AS division,
+
+    NULLIF(UPPER(TRIM(pb.name)), '') AS brand
+
+  FROM eligible_orders e
+
+  JOIN order_level o
+    ON o.mobile = e.mobile
+    AND o.order_id = e.order_id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oi.order_id = e.id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_product` pp
+    ON pp.id = oi.product_id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pb.id = pp.brand_id
+
+  LEFT JOIN tags nt
+    ON nt.product_id = pp.id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_style` ps
+    ON ps.id = pp.style_ref_id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_articletype` pa
+    ON pa.id = ps.article_type_id
+),
+
+-- 5. FOUR AGGREGATION COMBINATIONS
+expanded AS (
+  SELECT DISTINCT
+    b.mobile,
+    b.order_id,
+    b.order_date,
+    d.analysis_level,
+    d.division,
+    d.brand
+
+  FROM base b
+
+  CROSS JOIN UNNEST([
+
+    STRUCT(
+      'PLATFORM' AS analysis_level,
+      'ALL' AS division,
+      'ALL' AS brand
+    ),
+
+    STRUCT(
+      'DIVISION',
+      b.division,
+      'ALL'
+    ),
+
+    STRUCT(
+      'BRAND',
+      'ALL',
+      b.brand
+    ),
+
+    STRUCT(
+      'BRAND',
+      b.division,
+      b.brand
+    )
+
+  ]) d
+
+  WHERE d.division IS NOT NULL
+    AND d.brand IS NOT NULL
+),
+
+-- 6. FIRST PURCHASE WITHIN EACH COMBINATION
+customer_history AS (
+  SELECT
+    mobile,
+    analysis_level,
+    division,
+    brand,
+    order_date,
+
+    MIN(order_date) OVER (
+      PARTITION BY
+        mobile,
+        analysis_level,
+        division,
+        brand
+    ) AS first_order_date
+
+  FROM expanded
+),
+
+-- 7. UNIQUE MONTHLY CUSTOMER ACTIVITY
+monthly_activity AS (
+  SELECT DISTINCT
+    mobile,
+    analysis_level,
+    division,
+    brand,
+
+    DATE_TRUNC(
+      first_order_date, MONTH
+    ) AS cohort_month,
+
+    DATE_TRUNC(
+      order_date, MONTH
+    ) AS activity_month
+
+  FROM customer_history
+),
+
+-- 8. MONTH OFFSET
+cohort_base AS (
+  SELECT
+    analysis_level,
+    division,
+    brand,
+    cohort_month,
+    mobile,
+
+    DATE_DIFF(
+      activity_month,
+      cohort_month,
+      MONTH
+    ) AS month_number,
+
+    DATE_DIFF(
+      DATE_TRUNC(d.end_date, MONTH),
+      cohort_month,
+      MONTH
+    ) AS elapsed_months
+
+  FROM monthly_activity
+  CROSS JOIN date_range d
+)
+
+-- 9. FINAL COHORT OUTPUT
+SELECT
+  analysis_level,
+  division,
+  brand,
+  cohort_month,
+
+  COUNTIF(month_number = 0) AS M0,
+
+  IF(elapsed_months >= 1, COUNTIF(month_number = 1), NULL) AS M1,
+  IF(elapsed_months >= 2, COUNTIF(month_number = 2), NULL) AS M2,
+  IF(elapsed_months >= 3, COUNTIF(month_number = 3), NULL) AS M3,
+  IF(elapsed_months >= 4, COUNTIF(month_number = 4), NULL) AS M4,
+  IF(elapsed_months >= 5, COUNTIF(month_number = 5), NULL) AS M5,
+  IF(elapsed_months >= 6, COUNTIF(month_number = 6), NULL) AS M6,
+  IF(elapsed_months >= 7, COUNTIF(month_number = 7), NULL) AS M7,
+  IF(elapsed_months >= 8, COUNTIF(month_number = 8), NULL) AS M8,
+  IF(elapsed_months >= 9, COUNTIF(month_number = 9), NULL) AS M9,
+  IF(elapsed_months >= 10, COUNTIF(month_number = 10), NULL) AS M10,
+  IF(elapsed_months >= 11, COUNTIF(month_number = 11), NULL) AS M11,
+  IF(elapsed_months >= 12, COUNTIF(month_number = 12), NULL) AS M12,
+  IF(elapsed_months >= 13, COUNTIF(month_number = 13), NULL) AS M13,
+  IF(elapsed_months >= 14, COUNTIF(month_number = 14), NULL) AS M14,
+  IF(elapsed_months >= 15, COUNTIF(month_number = 15), NULL) AS M15,
+  IF(elapsed_months >= 16, COUNTIF(month_number = 16), NULL) AS M16,
+  IF(elapsed_months >= 17, COUNTIF(month_number = 17), NULL) AS M17,
+  IF(elapsed_months >= 18, COUNTIF(month_number = 18), NULL) AS M18,
+  IF(elapsed_months >= 19, COUNTIF(month_number = 19), NULL) AS M19,
+  IF(elapsed_months >= 20, COUNTIF(month_number = 20), NULL) AS M20,
+  IF(elapsed_months >= 21, COUNTIF(month_number = 21), NULL) AS M21,
+  IF(elapsed_months >= 22, COUNTIF(month_number = 22), NULL) AS M22,
+  IF(elapsed_months >= 23, COUNTIF(month_number = 23), NULL) AS M23,
+  IF(elapsed_months >= 24, COUNTIF(month_number = 24), NULL) AS M24,
+  IF(elapsed_months >= 25, COUNTIF(month_number = 25), NULL) AS M25,
+  IF(elapsed_months >= 26, COUNTIF(month_number = 26), NULL) AS M26,
+  IF(elapsed_months >= 27, COUNTIF(month_number = 27), NULL) AS M27,
+  IF(elapsed_months >= 28, COUNTIF(month_number = 28), NULL) AS M28
+
+FROM cohort_base
+
+GROUP BY
+  analysis_level,
+  division,
+  brand,
+  cohort_month,
+  elapsed_months
+
+ORDER BY
+  CASE analysis_level
+    WHEN 'PLATFORM' THEN 1
+    WHEN 'DIVISION' THEN 2
+    WHEN 'BRAND' THEN 3
+  END,
+  division,
+  brand,
+  cohort_month

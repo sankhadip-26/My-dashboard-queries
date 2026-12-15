@@ -1,0 +1,30 @@
+SELECT
+  nt.division AS division,
+  COALESCE(pb.name, 'NA') AS brand,
+  sc.code AS company_code,
+  pp.variant_id AS style_code,
+  pp.sku as sku,
+  pp.mrp,
+  pp.sp,
+  pp.offer_sp,
+  pp.original_sp,
+  pp.brand_offer_sp
+
+FROM `slikk-prod.slikkprodpublic.product_product` pp
+
+LEFT JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+  ON pp.brand_id = pb.id
+
+LEFT JOIN `slikk-prod.slikkanalytics.silver_new_product_tags` nt
+  ON pp.id = nt.product_id
+
+LEFT JOIN `slikk-prod.slikkprodpublic.store_company` sc
+  ON pp.company_id = sc.id
+
+WHERE pp.is_active = TRUE
+
+ORDER BY
+  division,
+  brand,
+  company_code,
+  style_code;

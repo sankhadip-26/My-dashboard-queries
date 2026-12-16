@@ -1,0 +1,37 @@
+WITH tags AS (
+  SELECT
+    product_id,
+    MAX(division) AS division,
+    MAX(category) AS category,
+    MAX(article_type) AS article_type
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+  GROUP BY product_id
+)
+
+SELECT
+  pp.id AS product_id,
+  pp.skid,
+  pp.sku,
+  pp.barcode,
+  nt.division,
+  pb.name AS brand,
+  nt.category,
+  nt.article_type,
+  pa.gender AS gender,
+  pp.variant_id AS style_code
+
+FROM `slikk-prod.slikkprodpublic.product_product` pp
+
+LEFT JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+  ON pb.id = pp.brand_id
+
+LEFT JOIN tags nt
+  ON nt.product_id = pp.id
+
+LEFT JOIN `slikk-prod.slikkprodpublic.product_style` ps
+  ON ps.id = pp.style_ref_id
+
+LEFT JOIN `slikk-prod.slikkprodpublic.product_articletype` pa
+  ON pa.id = ps.article_type_id
+
+ORDER BY pp.id;

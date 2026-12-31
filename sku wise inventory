@@ -1,0 +1,132 @@
+WITH qc_agg AS (
+  SELECT
+    gdn.indent_note_id,
+    qc.sku,
+    qc.company_id,
+    grn.store_id,
+    SUM(qc.qc_passed) AS qc_passed
+
+  FROM `slikk-prod.slikkprodpublic.product_goodsqualitycheck` qc
+
+  JOIN `slikk-prod.slikkprodpublic.product_goodsreceivednote` grn
+    ON qc.grn_id = grn.id
+
+  JOIN `slikk-prod.slikkprodpublic.product_goodsshipment` s
+    ON grn.shipment_id = COALESCE(s.parent_shipment_id, s.id)
+
+  JOIN `slikk-prod.slikkprodpublic.product_goodsdispatchnote` gdn
+    ON s.gdn_id = gdn.id
+
+  GROUP BY 1, 2, 3, 4
+),
+
+-- Current inventory by SKU and store
+current_inventory AS (
+  SELECT
+    UPPER(TRIM(pp.sku)) AS sku,
+    LOWER(ss.code) AS store_code,
+    SUM(COALESCE(pi.quantity, 0)) AS qty
+
+  FROM `slikk-prod.slikkprodpublic.product_inventory` pi
+
+  JOIN `slikk-prod.slikkprodpublic.product_product` pp
+    ON pi.product_id = pp.id
+
+  JOIN `slikk-prod.slikkprodpublic.store_store` ss
+    ON pi.store_id = ss.id
+
+  WHERE LOWER(ss.code) IN (
+    'slikk101', 'slikk102', 'slikk103', 'slikk104',
+    'slikk105', 'slikk106', 'slikk107', 'dhlblr101'
+  )
+
+  GROUP BY 1, 2
+),
+
+-- In-transit inventory using your original logic
+in_transit_inventory AS (
+  SELECT
+    UPPER(TRIM(i.sku)) AS sku,
+    LOWER(target_store.code) AS store_code,
+
+    SUM(
+      CASE
+        WHEN LOWER(inote.status) = 'fulfilled' THEN 0
+        ELSE GREATEST(
+          COALESCE(i.synced_quantity, 0)
+          - COALESCE(i.quantity_accepted, 0),
+          0
+        )
+      END
+    )
+    +
+    SUM(
+      CASE
+        WHEN DATE(inote.create_date, 'Asia/Kolkata')
+          >= DATE_SUB(
+            CURRENT_DATE('Asia/Kolkata'),
+            INTERVAL 2 MONTH
+          )
+        THEN GREATEST(
+          COALESCE(i.quantity_accepted, 0)
+          - COALESCE(qc.qc_passed, 0),
+          0
+        )
+        ELSE 0
+      END
+    ) AS qty
+
+  FROM `slikk-prod.slikkprodpublic.product_intentnoteitem` i
+
+  JOIN `slikk-prod.slikkprodpublic.product_intentnote` inote
+    ON i.intent_note_id = inote.id
+
+  JOIN `slikk-prod.slikkprodpublic.store_store` target_store
+    ON inote.target_store_id = target_store.id
+
+  LEFT JOIN qc_agg qc
+    ON qc.indent_note_id = i.intent_note_id
+    AND qc.sku = i.sku
+    AND qc.company_id = i.company_id
+    AND qc.store_id = inote.target_store_id
+
+  WHERE LOWER(inote.status) NOT IN ('rejected', 'draft')
+
+    AND LOWER(target_store.code) IN (
+      'slikk101', 'slikk102', 'slikk103', 'slikk104',
+      'slikk105', 'slikk106', 'slikk107', 'dhlblr101'
+    )
+
+  GROUP BY 1, 2
+),
+
+-- Combine current and in-transit inventory
+combined AS (
+  SELECT sku, store_code, qty
+  FROM current_inventory
+
+  UNION ALL
+
+  SELECT sku, store_code, qty
+  FROM in_transit_inventory
+)
+
+SELECT
+  sku,
+
+  SUM(IF(store_code = 'slikk101', qty, 0)) AS slikk101,
+  SUM(IF(store_code = 'slikk102', qty, 0)) AS slikk102,
+  SUM(IF(store_code = 'slikk103', qty, 0)) AS slikk103,
+  SUM(IF(store_code = 'slikk104', qty, 0)) AS slikk104,
+  SUM(IF(store_code = 'slikk105', qty, 0)) AS slikk105,
+  SUM(IF(store_code = 'slikk106', qty, 0)) AS slikk106,
+  SUM(IF(store_code = 'slikk107', qty, 0)) AS slikk107,
+  SUM(IF(store_code = 'dhlblr101', qty, 0)) AS DHLBLR101,
+
+  SUM(qty) AS total_effective_inventory
+
+FROM combined
+
+GROUP BY sku
+
+ORDER BY sku;
